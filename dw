@@ -1,0 +1,561 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="1.0.0"
+BRAND="dw"
+BRAND_FULL="Dwindi CLI"
+
+# Resolve script directory (supports symlinks from install)
+SCRIPT_DIR="$(cd "$(dirname "$(readlink "$0" 2>/dev/null || echo "$0")")" && pwd)"
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+MAGENTA='\033[0;35m'
+BOLD='\033[1m'
+DIM='\033[2m'
+NC='\033[0m'
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+
+show_help() {
+  echo ""
+  echo -e "${CYAN}${BOLD} ${BRAND} — ${BRAND_FULL}${NC}"
+  echo ""
+  echo -e " ${BOLD}Disk:${NC}"
+  echo "   dw clean                  Interactive cleanup menu"
+  echo "   dw scan                   Preview only (no changes)"
+  echo "   dw size                   Quick disk space check"
+  echo "   dw hogs                   Find top 20 largest folders"
+  echo "   dw git-trap               Check for accidental .git in home dir"
+  echo ""
+  echo -e " ${BOLD}Manage:${NC}"
+  echo "   dw install                Install dw to /usr/local/bin"
+  echo "   dw uninstall              Remove dw from /usr/local/bin"
+  echo "   dw update                 Update dw from project source"
+  echo "   dw --version              Show version"
+  echo "   dw --help                 Show this help"
+  echo ""
+  echo -e " ${DIM}Project: https://github.com/dwindiramadhana/dwcleaner${NC}"
+  echo ""
+}
+
+# ── Quick commands ────────────────────────────────────────────────────────────
+
+cmd_size() {
+  df -h / | awk 'NR==1 || NR==2{printf "%-12s %6s %6s %6s %s\n",$1,$2,$3,$4,$5}'
+}
+
+cmd_hogs() {
+  echo -e " ${BOLD}Top 20 largest items in ~:${NC}"
+  echo ""
+  echo -e "  ${DIM}Visible:${NC}"
+  du -sh ~/* 2>/dev/null | sort -rh | head -10
+  echo ""
+  echo -e "  ${DIM}Hidden:${NC}"
+  du -sh ~/.* 2>/dev/null | sort -rh | head -10
+}
+
+cmd_git_trap() {
+  if [ -d "$HOME/.git" ]; then
+    local mb
+    mb=$(du -sk "$HOME/.git" 2>/dev/null | cut -f1)
+    mb=$((mb / 1024))
+    echo -e " ${RED}${BOLD}!! .git found in home directory !!${NC}"
+    echo -e " Size: ${mb} MB"
+    echo ""
+    read -r -p " Remove it? [y/N]: " confirm
+    if [[ "$confirm" =~ ^[yY](es)?$ ]]; then
+      rm -rf "$HOME/.git"
+      echo -e " ${GREEN}Removed.${NC}"
+    fi
+  else
+    echo -e " ${GREEN}No .git trap found. You're safe.${NC}"
+  fi
+}
+
+# ── Install / Uninstall / Update ──────────────────────────────────────────────
+
+INSTALL_BIN="/usr/local/bin/dw"
+SOURCE_DIR="$(cd "$SCRIPT_DIR" && pwd)"
+
+cmd_install() {
+  if [ -L "$INSTALL_BIN" ] || [ -e "$INSTALL_BIN" ]; then
+    echo -e " ${YELLOW}dw is already installed at $INSTALL_BIN${NC}"
+    return 0
+  fi
+
+  if [ ! -d "$(dirname "$INSTALL_BIN")" ]; then
+    sudo mkdir -p "$(dirname "$INSTALL_BIN")"
+  fi
+
+  sudo ln -s "$SOURCE_DIR/dw" "$INSTALL_BIN"
+  sudo chmod +x "$INSTALL_BIN"
+  echo -e " ${GREEN}Installed!${NC} Run ${BOLD}dw${NC} from anywhere."
+  echo ""
+  show_help
+}
+
+cmd_uninstall() {
+  if [ -L "$INSTALL_BIN" ] || [ -e "$INSTALL_BIN" ]; then
+    sudo rm -f "$INSTALL_BIN"
+    echo -e " ${GREEN}Uninstalled.${NC} The project files remain at $SOURCE_DIR"
+  else
+    echo -e " ${DIM}dw is not installed system-wide.${NC}"
+  fi
+}
+
+cmd_update() {
+  if [ ! -d "$SOURCE_DIR" ]; then
+    echo -e " ${RED}Source not found at $SOURCE_DIR${NC}"
+    exit 1
+  fi
+  if [ -L "$INSTALL_BIN" ]; then
+    echo -e " ${GREEN}dw symlink is up to date.${NC}"
+  else
+    cmd_install
+  fi
+}
+
+# ── Cleaner config ────────────────────────────────────────────────────────────
+
+STALE_DAYS=90
+DEAD_DAYS=180
+HOME_DIR="$HOME"
+
+TIER1=(
+  "$HOME_DIR/.cache|Cache|System & SDK caches (pip, HuggingFace, etc.)"
+  "$HOME_DIR/.npm|npm|Node package cache"
+  "$HOME_DIR/.bun|bun|Bun package cache"
+  "$HOME_DIR/.gradle|Gradle|Gradle build cache"
+  "$HOME_DIR/.gemini|Gemini|Google Gemini AI cache"
+  "$HOME_DIR/.codeium|Codeium|Codeium AI extension cache"
+  "$HOME_DIR/.codex|Codex|OpenAI Codex CLI cache"
+  "$HOME_DIR/.dartServer|Dart|Dart analysis server cache"
+  "$HOME_DIR/.cargo/registry|Cargo|Cargo crate registry cache"
+  "$HOME_DIR/.claude/transcripts|Claude transcripts|Claude Code conversation logs"
+  "$HOME_DIR/.claude/todos|Claude todos|Claude Code task history"
+  "$HOME_DIR/.claude/file-history|Claude file-history|Claude Code edit snapshots"
+  "$HOME_DIR/.config/opencode|OpenCode|OpenCode tool cache"
+  "$HOME_DIR/.zcode|Zcode|ZCode AI cache"
+  "$HOME_DIR/.antigravity|Antigravity|Antigravity cache"
+  "$HOME_DIR/.enowxai|EnowXAI|EnowXAI cache"
+)
+
+TIER2=(
+  "$HOME_DIR/.nvm|nvm / Node.js|Needs nvm install to recover"
+  "$HOME_DIR/.rustup|Rust toolchain|Needs rustup install to recover"
+  "$HOME_DIR/.android|Android SDK|Needs Android Studio reinstall"
+  "$HOME_DIR/.dart-tool|Dart tools|Auto-rebuilds on next dart command"
+  "$HOME_DIR/.cursor|Cursor editor|Needs reinstall / re-login"
+  "$HOME_DIR/.windsurf|Windsurf editor|Needs reinstall / re-login"
+)
+
+GIT_TRAP="$HOME_DIR/.git"
+EXT_DIRS=(
+  "$HOME_DIR/.vscode/extensions"
+)
+
+# ── Helpers ───────────────────────────────────────────────────────────────────
+
+get_size_mb() {
+  local path="$1"
+  if [ ! -e "$path" ]; then echo "0"; return; fi
+  local kb; kb=$(du -sk "$path" 2>/dev/null | cut -f1)
+  echo $(( kb / 1024 ))
+}
+
+format_size() {
+  local mb=$1
+  if [ "$mb" -ge 1024 ]; then
+    printf "%.1f GB" "$(echo "scale=1; $mb / 1024" | bc)"
+  else
+    printf "%d MB" "$mb"
+  fi
+}
+
+get_file_age_days() {
+  local path="$1"
+  local now; now=$(date +%s)
+  local mtime; mtime=$(stat -f "%m" "$path" 2>/dev/null || echo "$now")
+  echo $(( (now - mtime) / 86400 ))
+}
+
+print_banner() {
+  echo ""
+  echo -e "${CYAN}${BOLD} ╔══════════════════════════════════════════════════╗ ${NC}"
+  echo -e "${CYAN}${BOLD} ║  ${BRAND} clean v${VERSION} — ${BRAND_FULL}              ║ ${NC}"
+  echo -e "${CYAN}${BOLD} ║       cache cleanup + extension audit            ║ ${NC}"
+  echo -e "${CYAN}${BOLD} ╚══════════════════════════════════════════════════╝ ${NC}"
+  echo ""
+}
+
+print_disk_space() {
+  local label="${1:-Current}"
+  local avail; avail=$(df -h / | awk 'NR==2{print $4}')
+  local used_pct; used_pct=$(df -h / | awk 'NR==2{print $5}')
+  echo -e " ${BOLD}${label} disk space:${NC}  ${avail} available  (${used_pct} used)"
+  echo ""
+}
+
+# ── Scan functions ────────────────────────────────────────────────────────────
+
+declare -a SELECTED=()
+TOTAL_RECLAIM_MB=0
+
+scan_tier() {
+  local tier_name="$1"
+  local tier_color="$2"
+  shift 2
+  local items=("$@")
+
+  echo -e " ${tier_color}${BOLD}── ${tier_name} ──${NC}"
+  local tier_total=0
+
+  for entry in "${items[@]}"; do
+    IFS='|' read -r path label desc <<< "$entry"
+    local mb; mb=$(get_size_mb "$path")
+    if [ "$mb" -gt 0 ]; then
+      local idx=${#SELECTED[@]}
+      SELECTED+=("$path|$mb|$label")
+      tier_total=$((tier_total + mb))
+      printf "   ${GREEN}[%2d]${NC}  %-8s  %s\n" "$idx" "$(format_size "$mb")" "$label"
+      echo -e "         ${DIM}${desc}${NC}"
+    fi
+  done
+
+  if [ "$tier_total" -eq 0 ]; then
+    echo -e "   ${DIM}(nothing found)${NC}"
+  fi
+  TOTAL_RECLAIM_MB=$((TOTAL_RECLAIM_MB + tier_total))
+  echo ""
+}
+
+scan_git_trap() {
+  if [ -d "$GIT_TRAP" ]; then
+    local mb; mb=$(get_size_mb "$GIT_TRAP")
+    if [ "$mb" -gt 0 ]; then
+      echo -e " ${RED}${BOLD}!! CRITICAL: Accidental .git in home directory !!${NC}"
+      local idx=${#SELECTED[@]}
+      SELECTED+=("$GIT_TRAP|$mb|.git (accidental repo)")
+      printf "   ${RED}[%2d]${NC}  %-8s  %s\n" "$idx" "$(format_size "$mb")" ".git — home dir git repo (no remote)"
+      echo -e "         ${DIM}This is the #1 silent disk killer. Safe to remove.${NC}"
+      TOTAL_RECLAIM_MB=$((TOTAL_RECLAIM_MB + mb))
+      echo ""
+    fi
+  fi
+}
+
+scan_extensions() {
+  local ext_base="$1"
+  if [ ! -d "$ext_base" ]; then return; fi
+
+  echo -e " ${MAGENTA}${BOLD}── EXTENSIONS — individual audit ──${NC}"
+  echo -e " ${DIM}Flags:  ${RED}DUPLICATE${NC} ${DIM}(old version)  ${YELLOW}STALE${NC} ${DIM}(>${STALE_DAYS}d)  ${RED}UNUSED${NC} ${DIM}(>${DEAD_DAYS}d)${NC}"
+  echo ""
+
+  declare -A latest_version=()
+  for ext_dir in "$ext_base"/*/; do
+    [ -d "$ext_dir" ] || continue
+    local basename; basename=$(basename "$ext_dir")
+    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    [ -z "$ext_id" ] && ext_id="$basename"
+
+    if [ -z "${latest_version[$ext_id]:-}" ]; then
+      latest_version["$ext_id"]="$ext_dir"
+    else
+      local current_mtime new_mtime
+      current_mtime=$(stat -f "%m" "${latest_version[$ext_id]}" 2>/dev/null || echo 0)
+      new_mtime=$(stat -f "%m" "$ext_dir" 2>/dev/null || echo 0)
+      if [ "$new_mtime" -gt "$current_mtime" ]; then
+        latest_version["$ext_id"]="$ext_dir"
+      fi
+    fi
+  done
+
+  local ext_total=0 ext_count=0
+  tmp_list=$(mktemp)
+  for ext_dir in "$ext_base"/*/; do
+    [ -d "$ext_dir" ] || continue
+    local mb; mb=$(get_size_mb "$ext_dir")
+    [ "$mb" -eq 0 ] && mb=1
+    echo "${mb} ${ext_dir}" >> "$tmp_list"
+  done
+  sort -rn "$tmp_list" -o "$tmp_list"
+
+  while IFS=' ' read -r mb ext_dir; do
+    local basename; basename=$(basename "$ext_dir")
+    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    [ -z "$ext_id" ] && ext_id="$basename"
+
+    local age_days; age_days=$(get_file_age_days "$ext_dir")
+    local flags="" flag_color="$NC"
+
+    if [ "${latest_version[$ext_id]:-}" != "$ext_dir" ]; then
+      flags="${flags} ${RED}DUPLICATE${NC}"
+      flag_color="$RED"
+    fi
+    if [ "$age_days" -gt "$DEAD_DAYS" ]; then
+      flags="${flags} ${RED}UNUSED${NC}(${age_days}d)"
+      flag_color="$RED"
+    elif [ "$age_days" -gt "$STALE_DAYS" ]; then
+      flags="${flags} ${YELLOW}STALE${NC}(${age_days}d)"
+      flag_color="$YELLOW"
+    fi
+
+    local idx=${#SELECTED[@]}
+    SELECTED+=("${ext_dir}|$mb|Extension: $basename")
+    ext_total=$((ext_total + mb))
+    ext_count=$((ext_count + 1))
+
+    printf "   ${flag_color}[%2d]${NC}  %-8s  %s${flags}\n" "$idx" "$(format_size "$mb")" "$basename"
+  done < "$tmp_list"
+  rm -f "$tmp_list"
+
+  if [ "$ext_count" -eq 0 ]; then
+    echo -e "   ${DIM}(no extensions found)${NC}"
+  else
+    echo ""
+    echo -e "   ${DIM}${ext_count} extensions totaling $(format_size "$ext_total")${NC}"
+    echo -e "   ${DIM}Tip: enter indices like 4,5,6 to remove specific ones${NC}"
+  fi
+  TOTAL_RECLAIM_MB=$((TOTAL_RECLAIM_MB + ext_total))
+  echo ""
+}
+
+# ── Selector logic ────────────────────────────────────────────────────────────
+
+select_tier1_only() {
+  local -n _to_delete="$1"
+  local -A tier2_paths=()
+  for entry in "${TIER2[@]}"; do
+    IFS='|' read -r path _ _ <<< "$entry"
+    tier2_paths["$path"]=1
+  done
+  for ext_dir in "${EXT_DIRS[@]}"; do
+    for ext_sub in "$ext_dir"/*/; do
+      [ -d "$ext_sub" ] && tier2_paths["$ext_sub"]=1
+    done
+  done
+  for entry in "${SELECTED[@]}"; do
+    IFS='|' read -r path mb label <<< "$entry"
+    [ -z "${tier2_paths[$path]:-}" ] && _to_delete["$path"]=1
+  done
+}
+
+select_duplicates() {
+  local -n _to_delete="$1"
+  for entry in "${SELECTED[@]}"; do
+    IFS='|' read -r path mb label <<< "$entry"
+    [[ "$label" != Extension:* ]] && continue
+    local basename; basename=$(basename "$path")
+    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    for ext_base in "${EXT_DIRS[@]}"; do
+      [[ "$path" != "$ext_base"* ]] && continue
+      local latest="" latest_mtime=0
+      for candidate in "$ext_base"/${ext_id}-*/; do
+        [ -d "$candidate" ] || continue
+        local mtime; mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
+        [ "$mtime" -gt "$latest_mtime" ] && { latest="$candidate"; latest_mtime="$mtime"; }
+      done
+      [ "$path" != "$latest" ] && _to_delete["$path"]=1
+    done
+  done
+}
+
+select_stale_and_duplicates() {
+  local -n _to_delete="$1"
+  for entry in "${SELECTED[@]}"; do
+    IFS='|' read -r path mb label <<< "$entry"
+    [[ "$label" != Extension:* ]] && continue
+    local age_days; age_days=$(get_file_age_days "$path")
+    local is_old=false; [ "$age_days" -gt "$STALE_DAYS" ] && is_old=true
+    local is_dup=false
+    local basename; basename=$(basename "$path")
+    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    for ext_base in "${EXT_DIRS[@]}"; do
+      [[ "$path" != "$ext_base"* ]] && continue
+      local latest="" latest_mtime=0
+      for candidate in "$ext_base"/${ext_id}-*/; do
+        [ -d "$candidate" ] || continue
+        local mtime; mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
+        [ "$mtime" -gt "$latest_mtime" ] && { latest="$candidate"; latest_mtime="$mtime"; }
+      done
+      [ "$path" != "$latest" ] && is_dup=true
+    done
+    $is_old || $is_dup && _to_delete["$path"]=1
+  done
+}
+
+select_by_indices() {
+  local -n _to_delete="$1"
+  local indices_str="$2"
+  IFS=',' read -ra indices <<< "$indices_str"
+  for idx in "${indices[@]}"; do
+    idx=$(echo "$idx" | tr -d ' ')
+    if [ "$idx" -ge 0 ] 2>/dev/null && [ "$idx" -lt "${#SELECTED[@]}" ]; then
+      IFS='|' read -r path mb label <<< "${SELECTED[$idx]}"
+      _to_delete["$path"]=1
+    fi
+  done
+}
+
+# ── Confirm and delete ────────────────────────────────────────────────────────
+
+confirm_and_delete() {
+  local -n _to_delete="$1"
+  local dry_run="${2:-false}"
+
+  if [ ${#_to_delete[@]} -eq 0 ]; then
+    echo -e "\n ${DIM}Nothing selected. Exiting.${NC}"
+    return
+  fi
+
+  echo ""
+  echo -e " ${RED}${BOLD}Will delete:${NC}"
+  local confirm_total=0
+  for entry in "${SELECTED[@]}"; do
+    IFS='|' read -r path mb label <<< "$entry"
+    if [ -n "${_to_delete[$path]:-}" ]; then
+      printf "   %-8s  %s\n" "$(format_size "$mb")" "$path"
+      confirm_total=$((confirm_total + mb))
+    fi
+  done
+  echo ""
+  echo -e " ${BOLD}Reclaiming: $(format_size "$confirm_total")${NC}"
+  echo ""
+
+  if $dry_run; then
+    echo -e " ${DIM}(scan mode — no changes made)${NC}"
+    return
+  fi
+
+  read -r -p " Proceed? [y/N]: " confirm
+  if [[ ! "$confirm" =~ ^[yY](es)?$ ]]; then
+    echo -e "\n ${DIM}Cancelled.${NC}"
+    return
+  fi
+
+  echo ""
+  echo -e " ${BOLD}Cleaning...${NC}"
+  local deleted=0 failed=0
+
+  for entry in "${SELECTED[@]}"; do
+    IFS='|' read -r path mb label <<< "$entry"
+    if [ -n "${_to_delete[$path]:-}" ]; then
+      if [ -e "$path" ]; then
+        if rm -rf "$path" 2>/dev/null; then
+          echo -e "   ${GREEN}✓${NC} Removed $label ($(format_size "$mb"))"
+          deleted=$((deleted + 1))
+        else
+          echo -e "   ${RED}✗${NC} Failed to remove $path"
+          failed=$((failed + 1))
+        fi
+      fi
+    fi
+  done
+
+  echo ""
+  echo -e " ${BOLD}──────────────────────────────────────────────────${NC}"
+  echo -e " ${GREEN}${BOLD}Done!${NC} Removed $deleted item(s)."
+  [ "$failed" -gt 0 ] && echo -e " ${YELLOW}${BOLD}$failed failed${NC} (may need sudo or app is running)"
+  echo ""
+  print_disk_space "After"
+}
+
+# ── Interactive menu ──────────────────────────────────────────────────────────
+
+run_interactive() {
+  local dry_run="${1:-false}"
+
+  clear
+  print_banner
+  print_disk_space "Before"
+
+  echo -e " ${BOLD}Scanning for cleanable items...${NC}"
+  echo ""
+
+  SELECTED=()
+  TOTAL_RECLAIM_MB=0
+
+  scan_git_trap
+  scan_tier "TIER 1 — Safe caches (auto-regenerate)" "$GREEN" "${TIER1[@]}"
+  scan_tier "TIER 2 — Reinstallable toolchains" "$YELLOW" "${TIER2[@]}"
+  for ext_dir in "${EXT_DIRS[@]}"; do
+    scan_extensions "$ext_dir"
+  done
+
+  echo -e " ${BOLD}──────────────────────────────────────────────────${NC}"
+  if [ "$TOTAL_RECLAIM_MB" -gt 0 ]; then
+    echo -e " ${BOLD}Total reclaimable: $(format_size "$TOTAL_RECLAIM_MB")${NC}"
+  else
+    echo -e " ${GREEN}Everything is clean! Nothing to remove.${NC}"
+    echo ""
+    return
+  fi
+  echo ""
+
+  if $dry_run; then
+    echo -e " ${DIM}(scan mode — listing only, no deletions)${NC}"
+    echo ""
+    return
+  fi
+
+  echo -e " ${BOLD}Options:${NC}"
+  echo "   a        — Clean ALL items above"
+  echo "   1        — Clean Tier 1 only (safe caches, recommended)"
+  echo "   4,5,6    — Clean specific items by index number"
+  echo "   d        — Clean DUPLICATE extensions only"
+  echo "   s        — Clean STALE + DUPLICATE extensions only"
+  echo "   c        — Cancel"
+  echo ""
+  read -r -p " Your choice [a/1/d/s/c] (default: 1): " choice
+  choice="${choice:-1}"
+
+  local -A to_delete=()
+
+  case "$choice" in
+    a|A)
+      for entry in "${SELECTED[@]}"; do
+        IFS='|' read -r path mb label <<< "$entry"
+        to_delete["$path"]=1
+      done
+      ;;
+    1) select_tier1_only to_delete ;;
+    d|D) select_duplicates to_delete ;;
+    s|S) select_stale_and_duplicates to_delete ;;
+    c|C|q|Q)
+      echo -e "\n ${DIM}Cancelled.${NC}"
+      return
+      ;;
+    *) select_by_indices to_delete "$choice" ;;
+  esac
+
+  confirm_and_delete to_delete "$dry_run"
+}
+
+# ── Dispatch ──────────────────────────────────────────────────────────────────
+
+case "${1:-}" in
+  clean|"")   run_interactive false ;;
+  scan)       run_interactive true ;;
+  size)       cmd_size ;;
+  hogs)       cmd_hogs ;;
+  git-trap)   cmd_git_trap ;;
+  install)    cmd_install ;;
+  uninstall)  cmd_uninstall ;;
+  update)     cmd_update ;;
+  --version|-v)
+    echo "dw ${VERSION}"
+    ;;
+  --help|-h|help)
+    show_help
+    ;;
+  *)
+    echo -e " ${RED}Unknown command: $1${NC}"
+    echo ""
+    show_help
+    exit 1
+    ;;
+esac
