@@ -51,10 +51,10 @@ cmd_hogs() {
   echo -e " ${BOLD}Top 20 largest items in ~:${NC}"
   echo ""
   echo -e "  ${DIM}Visible:${NC}"
-  du -sh ~/* 2>/dev/null | sort -rh | head -10
+  du -sh ~/* 2>/dev/null | sort -rh | head -10 || true
   echo ""
   echo -e "  ${DIM}Hidden:${NC}"
-  du -sh ~/.* 2>/dev/null | sort -rh | head -10
+  du -sh ~/.* 2>/dev/null | sort -rh | head -10 || true
 }
 
 cmd_git_trap() {
@@ -162,7 +162,11 @@ EXT_DIRS=(
 get_size_mb() {
   local path="$1"
   if [ ! -e "$path" ]; then echo "0"; return; fi
-  local kb; kb=$(du -sk "$path" 2>/dev/null | cut -f1)
+  # du returns non-zero on unreadable subdirs; `|| kb=0` keeps set -o pipefail
+  # from aborting the whole scan.
+  local kb
+  kb=$(du -sk "$path" 2>/dev/null | cut -f1) || kb=0
+  [[ "$kb" =~ ^[0-9]+$ ]] || kb=0
   echo $(( kb / 1024 ))
 }
 
@@ -200,9 +204,35 @@ print_disk_space() {
 }
 
 # ── Scan functions ────────────────────────────────────────────────────────────
+#
+# NOTE: This script targets bash 3.2 (the default /bin/bash on macOS), so it
+# avoids associative arrays (`declare -A`/`local -A`) and namerefs (`local -n`),
+# which require bash 4+. The "to delete" set is held in the global indexed
+# array TO_DELETE and accessed via the td_* helpers below.
 
 declare -a SELECTED=()
+declare -a TO_DELETE=()
 TOTAL_RECLAIM_MB=0
+
+# Parallel-indexed-array emulation of an associative array (bash 3.2 has none).
+# Used by scan_extensions to track the newest dir per extension id.
+_LV_IDS=()
+_LV_DIRS=()
+_lv_reset() { _LV_IDS=(); _LV_DIRS=(); }
+_lv_get() {  # $1=id  -> echoes dir on stdout, returns 0 if found else 1
+  local id="$1" i
+  for i in "${!_LV_IDS[@]}"; do
+    [ "${_LV_IDS[$i]}" = "$id" ] && { printf '%s' "${_LV_DIRS[$i]}"; return 0; }
+  done
+  return 1
+}
+_lv_set() {  # $1=id  $2=dir
+  local id="$1" dir="$2" i
+  for i in "${!_LV_IDS[@]}"; do
+    if [ "${_LV_IDS[$i]}" = "$id" ]; then _LV_DIRS[$i]="$dir"; return 0; fi
+  done
+  _LV_IDS+=("$id"); _LV_DIRS+=("$dir")
+}
 
 scan_tier() {
   local tier_name="$1"
@@ -255,21 +285,22 @@ scan_extensions() {
   echo -e " ${DIM}Flags:  ${RED}DUPLICATE${NC} ${DIM}(old version)  ${YELLOW}STALE${NC} ${DIM}(>${STALE_DAYS}d)  ${RED}UNUSED${NC} ${DIM}(>${DEAD_DAYS}d)${NC}"
   echo ""
 
-  declare -A latest_version=()
+  _lv_reset
   for ext_dir in "$ext_base"/*/; do
     [ -d "$ext_dir" ] || continue
     local basename; basename=$(basename "$ext_dir")
     local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
     [ -z "$ext_id" ] && ext_id="$basename"
 
-    if [ -z "${latest_version[$ext_id]:-}" ]; then
-      latest_version["$ext_id"]="$ext_dir"
+    local cur; cur=$(_lv_get "$ext_id") || true
+    if [ -z "$cur" ]; then
+      _lv_set "$ext_id" "$ext_dir"
     else
       local current_mtime new_mtime
-      current_mtime=$(stat -f "%m" "${latest_version[$ext_id]}" 2>/dev/null || echo 0)
+      current_mtime=$(stat -f "%m" "$cur" 2>/dev/null || echo 0)
       new_mtime=$(stat -f "%m" "$ext_dir" 2>/dev/null || echo 0)
       if [ "$new_mtime" -gt "$current_mtime" ]; then
-        latest_version["$ext_id"]="$ext_dir"
+        _lv_set "$ext_id" "$ext_dir"
       fi
     fi
   done
@@ -292,7 +323,8 @@ scan_extensions() {
     local age_days; age_days=$(get_file_age_days "$ext_dir")
     local flags="" flag_color="$NC"
 
-    if [ "${latest_version[$ext_id]:-}" != "$ext_dir" ]; then
+    local latest; latest=$(_lv_get "$ext_id") || true
+    if [ "$latest" != "$ext_dir" ]; then
       flags="${flags} ${RED}DUPLICATE${NC}"
       flag_color="$RED"
     fi
@@ -325,78 +357,93 @@ scan_extensions() {
 }
 
 # ── Selector logic ────────────────────────────────────────────────────────────
+#
+# The "to delete" set lives in the global indexed array TO_DELETE. These helpers
+# expose add/has/reset so the select_* functions can populate it without namerefs.
+
+td_reset() { TO_DELETE=(); }
+td_add()   { TO_DELETE+=("$1"); }
+td_has() {  # $1=path -> returns 0 if path is in TO_DELETE, else 1
+  local p="$1" x
+  for x in "${TO_DELETE[@]}"; do [ "$x" = "$p" ] && return 0; done
+  return 1
+}
 
 select_tier1_only() {
-  local -n _to_delete="$1"
-  local -A tier2_paths=()
+  local exclude="" entry path rest ext_dir ext_sub
   for entry in "${TIER2[@]}"; do
-    IFS='|' read -r path _ _ <<< "$entry"
-    tier2_paths["$path"]=1
+    IFS='|' read -r path rest <<< "$entry"
+    exclude+="$path"$'\n'
   done
   for ext_dir in "${EXT_DIRS[@]}"; do
     for ext_sub in "$ext_dir"/*/; do
-      [ -d "$ext_sub" ] && tier2_paths["$ext_sub"]=1
+      [ -d "$ext_sub" ] && exclude+="$ext_sub"$'\n'
     done
   done
   for entry in "${SELECTED[@]}"; do
-    IFS='|' read -r path mb label <<< "$entry"
-    [ -z "${tier2_paths[$path]:-}" ] && _to_delete["$path"]=1
+    IFS='|' read -r path rest <<< "$entry"
+    if ! printf '%s\n' "$exclude" | grep -qxF "$path"; then
+      td_add "$path"
+    fi
   done
 }
 
 select_duplicates() {
-  local -n _to_delete="$1"
+  local entry path mb label basename ext_id ext_base latest latest_mtime candidate mtime
   for entry in "${SELECTED[@]}"; do
     IFS='|' read -r path mb label <<< "$entry"
     [[ "$label" != Extension:* ]] && continue
-    local basename; basename=$(basename "$path")
-    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    basename=$(basename "$path")
+    ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
     for ext_base in "${EXT_DIRS[@]}"; do
       [[ "$path" != "$ext_base"* ]] && continue
-      local latest="" latest_mtime=0
+      latest=""; latest_mtime=0
       for candidate in "$ext_base"/${ext_id}-*/; do
         [ -d "$candidate" ] || continue
-        local mtime; mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
+        mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
         [ "$mtime" -gt "$latest_mtime" ] && { latest="$candidate"; latest_mtime="$mtime"; }
       done
-      [ "$path" != "$latest" ] && _to_delete["$path"]=1
+      if [ "$path" != "$latest" ]; then td_add "$path"; fi
     done
   done
 }
 
 select_stale_and_duplicates() {
-  local -n _to_delete="$1"
+  local entry path mb label age_days basename ext_id ext_base
+  local latest latest_mtime candidate mtime
+  local is_old is_dup
   for entry in "${SELECTED[@]}"; do
     IFS='|' read -r path mb label <<< "$entry"
     [[ "$label" != Extension:* ]] && continue
-    local age_days; age_days=$(get_file_age_days "$path")
-    local is_old=false; [ "$age_days" -gt "$STALE_DAYS" ] && is_old=true
-    local is_dup=false
-    local basename; basename=$(basename "$path")
-    local ext_id; ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
+    age_days=$(get_file_age_days "$path")
+    is_old=false; [ "$age_days" -gt "$STALE_DAYS" ] && is_old=true
+    is_dup=false
+    basename=$(basename "$path")
+    ext_id=$(echo "$basename" | sed -E 's/(.*)-[0-9]+(\.[0-9]+)+.*/\1/')
     for ext_base in "${EXT_DIRS[@]}"; do
       [[ "$path" != "$ext_base"* ]] && continue
-      local latest="" latest_mtime=0
+      latest=""; latest_mtime=0
       for candidate in "$ext_base"/${ext_id}-*/; do
         [ -d "$candidate" ] || continue
-        local mtime; mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
+        mtime=$(stat -f "%m" "$candidate" 2>/dev/null || echo 0)
         [ "$mtime" -gt "$latest_mtime" ] && { latest="$candidate"; latest_mtime="$mtime"; }
       done
       [ "$path" != "$latest" ] && is_dup=true
     done
-    $is_old || $is_dup && _to_delete["$path"]=1
+    if $is_old || $is_dup; then td_add "$path"; fi
   done
 }
 
 select_by_indices() {
-  local -n _to_delete="$1"
-  local indices_str="$2"
+  local indices_str="$1"
+  local -a indices
+  local idx path rest
   IFS=',' read -ra indices <<< "$indices_str"
   for idx in "${indices[@]}"; do
     idx=$(echo "$idx" | tr -d ' ')
     if [ "$idx" -ge 0 ] 2>/dev/null && [ "$idx" -lt "${#SELECTED[@]}" ]; then
-      IFS='|' read -r path mb label <<< "${SELECTED[$idx]}"
-      _to_delete["$path"]=1
+      IFS='|' read -r path rest <<< "${SELECTED[$idx]}"
+      td_add "$path"
     fi
   done
 }
@@ -404,20 +451,19 @@ select_by_indices() {
 # ── Confirm and delete ────────────────────────────────────────────────────────
 
 confirm_and_delete() {
-  local -n _to_delete="$1"
-  local dry_run="${2:-false}"
+  local dry_run="${1:-false}"
+  local entry path mb label confirm_total=0 confirm deleted=0 failed=0
 
-  if [ ${#_to_delete[@]} -eq 0 ]; then
+  if [ ${#TO_DELETE[@]} -eq 0 ]; then
     echo -e "\n ${DIM}Nothing selected. Exiting.${NC}"
     return
   fi
 
   echo ""
   echo -e " ${RED}${BOLD}Will delete:${NC}"
-  local confirm_total=0
   for entry in "${SELECTED[@]}"; do
     IFS='|' read -r path mb label <<< "$entry"
-    if [ -n "${_to_delete[$path]:-}" ]; then
+    if td_has "$path"; then
       printf "   %-8s  %s\n" "$(format_size "$mb")" "$path"
       confirm_total=$((confirm_total + mb))
     fi
@@ -439,11 +485,10 @@ confirm_and_delete() {
 
   echo ""
   echo -e " ${BOLD}Cleaning...${NC}"
-  local deleted=0 failed=0
 
   for entry in "${SELECTED[@]}"; do
     IFS='|' read -r path mb label <<< "$entry"
-    if [ -n "${_to_delete[$path]:-}" ]; then
+    if td_has "$path"; then
       if [ -e "$path" ]; then
         if rm -rf "$path" 2>/dev/null; then
           echo -e "   ${GREEN}✓${NC} Removed $label ($(format_size "$mb"))"
@@ -513,26 +558,27 @@ run_interactive() {
   read -r -p " Your choice [a/1/d/s/c] (default: 1): " choice
   choice="${choice:-1}"
 
-  local -A to_delete=()
+  td_reset
 
   case "$choice" in
     a|A)
+      local entry path rest
       for entry in "${SELECTED[@]}"; do
-        IFS='|' read -r path mb label <<< "$entry"
-        to_delete["$path"]=1
+        IFS='|' read -r path rest <<< "$entry"
+        td_add "$path"
       done
       ;;
-    1) select_tier1_only to_delete ;;
-    d|D) select_duplicates to_delete ;;
-    s|S) select_stale_and_duplicates to_delete ;;
+    1) select_tier1_only ;;
+    d|D) select_duplicates ;;
+    s|S) select_stale_and_duplicates ;;
     c|C|q|Q)
       echo -e "\n ${DIM}Cancelled.${NC}"
       return
       ;;
-    *) select_by_indices to_delete "$choice" ;;
+    *) select_by_indices "$choice" ;;
   esac
 
-  confirm_and_delete to_delete "$dry_run"
+  confirm_and_delete "$dry_run"
 }
 
 # ── Dispatch ──────────────────────────────────────────────────────────────────
